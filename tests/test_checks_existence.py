@@ -2175,3 +2175,39 @@ def test_wc101_circular_import_silent_when_one_start_works(repo):
 
     repo.write({"app/compat.py": "from app.console import stream\n\n\nclass Wrapper: ...\n"})
     assert findings_for(repo.check(), "WC101")
+
+def test_wc101_django_settings_wrong_path(repo):
+    repo.write(
+        {
+            "app/billing/__init__.py": "",
+            "app/billing/apps.py": "class BillingConfig:\n    pass\n",
+        }
+    ).commit("billing")
+    repo.write({"app/settings.py": 'INSTALLED_APPS = [\n    "app.bliling",\n]\n'})
+    (f,) = findings_for(repo.check(), "WC101")
+    assert f.path == "app/settings.py"
+    assert f.line == 2
+    assert "bliling" in f.message
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        'INSTALLED_APPS = ["app.billing"]\n',
+        'INSTALLED_APPS = ["app.billing.apps.BillingConfig"]\n',
+        'INSTALLED_APPS = ["django.contrib.admin"]\n',
+        'MIDDLEWARE = ["app.billing.apps.BillingConfig"]\n',
+        'ROOT_URLCONF = "app.billing"\n',
+        'WSGI_APPLICATION = "app.billing.apps.BillingConfig"\n',
+        'ROOT_URLCONF = "third_party.urls"\n',
+    ],
+)
+def test_wc101_django_settings_near_misses_stay_silent(repo, code):
+    repo.write(
+        {
+            "app/billing/__init__.py": "",
+            "app/billing/apps.py": "class BillingConfig:\n    pass\n",
+        }
+    ).commit("billing")
+    repo.write({"app/settings.py": code})
+    assert not findings_for(repo.check(), "WC101")
