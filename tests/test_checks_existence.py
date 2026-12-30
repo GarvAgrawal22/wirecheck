@@ -2175,3 +2175,32 @@ def test_wc101_circular_import_silent_when_one_start_works(repo):
 
     repo.write({"app/compat.py": "from app.console import stream\n\n\nclass Wrapper: ...\n"})
     assert findings_for(repo.check(), "WC101")
+
+def test_wc101_uvicorn_run_missing_target(repo):
+    repo.write({"app/main.py": "app = object()\n"}).commit("main")
+    repo.write({"app/start.py": 'import uvicorn\n\nuvicorn.run("app.main:ap")\n'})
+    (f,) = findings_for(repo.check(), "WC101")
+    assert f.path == "app/start.py"
+    assert f.line == 3
+    assert "`ap` is not defined in `app.main`" in f.message
+    assert "app" in f.hint
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        'import uvicorn\n\nuvicorn.run("app.main:app")\n',
+        'import uvicorn\n\nuvicorn.run("app.main:create_app()")\n',
+        'import uvicorn\n\nuvicorn.run("app.main:app.asgi")\n',
+        'from uvicorn import run\n\nrun(app="app.main:app")\n',
+        'import uvicorn\n\nuvicorn.run("third_party.main:ap")\n',
+    ],
+)
+def test_wc101_uvicorn_run_near_misses_stay_silent(repo, code):
+    repo.write(
+        {
+            "app/main.py": "app = object()\n\n\ndef create_app():\n    return app\n",
+        }
+    ).commit("main")
+    repo.write({"app/start.py": code})
+    assert not findings_for(repo.check(), "WC101")
