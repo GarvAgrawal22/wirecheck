@@ -3030,3 +3030,46 @@ def test_wc403_linter_settings_moved_from_ruff_toml_or_new_project(repo):
     repo.delete("ruff.toml")
     repo.write({"pyproject.toml": "[project]\nname = 'x'\n" + lint, "tools/pyproject.toml": lint})
     assert not findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize(
+    "config,expected",
+    [
+        ('select = ["F"]\nignore = ["F821"]', ["F821"]),
+        ('ignore = ["D203"]', []),
+    ],
+)
+def test_wc403_ruff_default_selection(repo, config, expected):
+    project = "[project]\nname = 'app'\n"
+    repo.write({"pyproject.toml": project}).commit("base")
+    repo.write({"pyproject.toml": project + "[tool.ruff.lint]\n" + config + "\n"})
+    assert [f.symbol for f in findings_for(repo.check(), "WC403")] == expected
+
+
+def test_wc403_linter_migration_compares_both_tools(repo):
+    project = "[project]\nname = 'app'\n"
+    repo.write({"pyproject.toml": project, "ruff.toml": 'lint.ignore = ["F401"]\n'}).commit("base")
+    repo.delete("ruff.toml")
+    repo.write(
+        {"pyproject.toml": project + '[tool.ruff.lint]\nignore = ["F401", "F821"]\n[tool.mypy]\nignore_errors = true\n'}
+    )
+    assert {f.symbol for f in findings_for(repo.check(), "WC403")} == {"F821", "ignore_errors"}
+
+
+def test_wc403_suppression_belongs_to_the_setting_line(repo):
+    project = "[project]\nname = 'app'\n"
+    repo.write({"pyproject.toml": project}).commit("base")
+    repo.write(
+        {
+            "pyproject.toml": project
+            + """# "F821" ignore_errors = true  # wirecheck: ignore[WC403]
+[tool.ruff.lint]
+ignore = [
+    "F821",
+]
+[tool.mypy]
+ignore_errors = true
+"""
+        }
+    )
+    assert {(f.symbol, f.line) for f in findings_for(repo.check(), "WC403")} == {("F821", 6), ("ignore_errors", 9)}
