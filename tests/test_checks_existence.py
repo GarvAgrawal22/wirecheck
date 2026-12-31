@@ -103,7 +103,7 @@ def test_wc101_django_settings_near_misses_stay_silent(repo, code):
 
 def test_wc101_django_settings_added_with_plus(repo):
     repo.write({"app/billing/__init__.py": ""}).commit("billing")
-    repo.write({"app/dev.py": 'from app.settings import *\n\nINSTALLED_APPS += ["app.bliling"]\n'})
+    repo.write({"app/dev.py": 'INSTALLED_APPS = []\nINSTALLED_APPS += ["app.bliling"]\n'})
     assert findings_for(repo.check(), "WC101")
 
 
