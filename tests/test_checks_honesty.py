@@ -2587,3 +2587,23 @@ def test_wc403_asserts_two_helpers_deep_are_not_lost(repo):
     repo.write({"tests/test_h.py": before}).commit()
     repo.write({"tests/test_h.py": after})
     assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_ruff_new_ignored_rule(repo):
+    repo.write({"pyproject.toml": '[tool.ruff.lint]\nignore = ["E501"]\n'}).commit("base")
+    repo.write({"pyproject.toml": '[tool.ruff.lint]\nignore = ["E501", "F821"]\n'})
+    findings = findings_for(repo.check(), "WC403")
+    assert any("F821" in f.message for f in findings)
+
+
+def test_wc403_ruff_resorted_ignore_stays_silent(repo):
+    repo.write({"pyproject.toml": '[tool.ruff.lint]\nignore = ["E501", "F821"]\n'}).commit("base")
+    repo.write({"pyproject.toml": '[tool.ruff.lint]\nignore = ["F821", "E501"]\n'})
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_mypy_ignore_errors_true(repo):
+    repo.write({"pyproject.toml": "[tool.mypy]\nstrict = true\n"}).commit("base")
+    repo.write({"pyproject.toml": "[tool.mypy]\nstrict = true\nignore_errors = true\n"})
+    findings = findings_for(repo.check(), "WC403")
+    assert any("ignore_errors" in f.message for f in findings)

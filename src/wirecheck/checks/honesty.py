@@ -1274,6 +1274,7 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
     yield from removed_ci_test_steps(ctx)
     yield from _pytest_settings_weakened(ctx)
     yield from _new_coverage_exclusions(ctx)
+    yield from disabled_linter_settings(ctx)
     own_names = _own_test_names(ctx)
     moved = _new_test_names(ctx, own_names)
     source_removed = _source_removed(ctx)
@@ -1462,6 +1463,80 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
                     f"test `{old.qualname}` was deleted",
                     "Restore the test, or justify its removal.",
                     old.qualname,
+                )
+
+def _load_toml(text: str | None) -> dict:
+    if not text:
+        return {}
+    try:
+        return tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return {}
+
+
+def _ruff_ignored(data: dict) -> dict[str, set[str]]:
+    tool = data.get("tool")
+    if not isinstance(tool, dict):
+        return {}
+    ruff = tool.get("ruff")
+    if not isinstance(ruff, dict):
+        return {}
+    out: dict[str, set[str]] = {}
+    sections: list[tuple[str, dict]] = [("tool.ruff", ruff)]
+    lint = ruff.get("lint")
+    if isinstance(lint, dict):
+        sections.append(("tool.ruff.lint", lint))
+    for prefix, sec in sections:
+        for key in ("ignore", "extend-ignore"):
+            vals = sec.get(key)
+            if isinstance(vals, list):
+                out[f"{prefix}.{key}"] = {v for v in vals if isinstance(v, str)}
+    return out
+
+
+def disabled_linter_settings(ctx: CheckContext) -> Iterator[Finding]:
+    """WC403: a linter rule or type checker is switched off in pyproject.toml."""
+    changed = set(ctx.changes.changed_files) | set(ctx.changes.new_files)
+    for path in sorted(changed):
+        if PurePosixPath(path).name != "pyproject.toml":
+            continue
+        new_path = ctx.index.root / path
+        try:
+            new_text = new_path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        old_text = ctx.changes.base_sources.get(path)
+        old_data = _load_toml(old_text)
+        new_data = _load_toml(new_text)
+
+        old_ruff = _ruff_ignored(old_data)
+        new_ruff = _ruff_ignored(new_data)
+        for section_key, new_rules in new_ruff.items():
+            added = sorted(new_rules - old_ruff.get(section_key, set()))
+            if added:
+                rules_str = ", ".join(added)
+                yield finding(
+                    "WC403",
+                    Severity.WARNING,
+                    path,
+                    1,
+                    f"Ruff `{section_key}` gained ignored rule(s): {rules_str}",
+                    "Fix the reported issues instead of adding rules to ignore.",
+                    rules_str,
+                )
+
+        old_mypy = old_data.get("tool", {}).get("mypy", {}) if isinstance(old_data.get("tool"), dict) else {}
+        new_mypy = new_data.get("tool", {}).get("mypy", {}) if isinstance(new_data.get("tool"), dict) else {}
+        if isinstance(new_mypy, dict) and new_mypy.get("ignore_errors") is True:
+            if not (isinstance(old_mypy, dict) and old_mypy.get("ignore_errors") is True):
+                yield finding(
+                    "WC403",
+                    Severity.WARNING,
+                    path,
+                    1,
+                    "mypy `tool.mypy.ignore_errors` was set to true",
+                    "Fix the type errors instead of disabling mypy.",
+                    "ignore_errors",
                 )
 
 
