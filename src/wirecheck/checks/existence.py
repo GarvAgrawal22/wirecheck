@@ -775,6 +775,7 @@ def missing_url_for_views(ctx: CheckContext) -> Iterator[Finding]:
             target,
         )
 
+
 def _uvicorn_run_names(tree: ast.AST) -> tuple[set[str], set[str]]:
     """Return (direct `run` names, `uvicorn` module aliases) imported in `tree`."""
     run_names: set[str] = set()

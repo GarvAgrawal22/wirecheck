@@ -2176,6 +2176,7 @@ def test_wc101_circular_import_silent_when_one_start_works(repo):
     repo.write({"app/compat.py": "from app.console import stream\n\n\nclass Wrapper: ...\n"})
     assert findings_for(repo.check(), "WC101")
 
+
 def test_wc101_uvicorn_run_missing_target(repo):
     repo.write({"app/main.py": "app = object()\n"}).commit("main")
     repo.write({"app/start.py": 'import uvicorn\n\nuvicorn.run("app.main:ap")\n'})
