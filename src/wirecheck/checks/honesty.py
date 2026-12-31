@@ -1873,7 +1873,7 @@ def _old_ruff_config(ctx: CheckContext, where: PurePosixPath, old: dict) -> dict
     name, text = _deleted_linter_config(ctx, where, (".ruff.toml", "ruff.toml", ".flake8"))
     if name.endswith(".toml"):
         return {"tool": {"ruff": _load_toml(text)}}
-    if name == ".flake8":
+    if name == ".flake8" and not isinstance(_toml_setting(old, "tool", "ruff"), dict):
         ini = configparser.ConfigParser(interpolation=None)
         with suppress(configparser.Error):
             ini.read_string(text)

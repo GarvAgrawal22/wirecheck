@@ -3073,3 +3073,20 @@ ignore_errors = true
         }
     )
     assert {(f.symbol, f.line) for f in findings_for(repo.check(), "WC403")} == {("F821", 6), ("ignore_errors", 9)}
+
+def test_wc403_ruff_existing_config_ignores_deleted_flake8(repo):
+    repo.write({
+        "pyproject.toml": '[tool.ruff.lint]\nselect = ["F"]\n',
+        ".flake8": "[flake8]\nignore = F821\n",
+    }).commit("base")
+    (repo.root / ".flake8").unlink()
+    repo.write({
+        "pyproject.toml": '[tool.ruff.lint]\nselect = ["F"]\nignore = ["F821"]\n',
+    })
+    findings = [
+        f
+        for f in findings_for(repo.check(), "WC403")
+        if f.severity.value == "warning" and "F821" in f.message
+    ]
+    assert len(findings) == 1
+    assert findings[0].line == 3
