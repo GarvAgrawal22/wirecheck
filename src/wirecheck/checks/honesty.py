@@ -9,6 +9,7 @@ import symtable
 import tomllib
 from collections import Counter, defaultdict
 from collections.abc import Collection, Iterator
+from contextlib import suppress
 from pathlib import PurePosixPath
 
 from .. import gitdiff, pyfacts
@@ -101,8 +102,17 @@ def _placeholder_allowed(ctx: CheckContext, m: Module, sym: Symbol) -> bool:
     """Stubs that are meant to be empty: no-ops, abstract methods, hook specifications, dunders."""
     if sym.kind not in ("function", "method") or sym.is_dunder:
         return True
+    if sym.type_checking and sym.stub == "ellipsis":
+        return True
     if any(w in sym.name.lower() for w in _NOOP_WORDS) or _is_abstract_context(ctx, m, sym):
         return True
+    if (
+        m.sets_down_revision
+        and sym.kind == "function"
+        and sym.name in {"upgrade", "downgrade"}
+        and sym.stub in {"pass", "ellipsis", "docstring"}
+    ):
+        return True  # Alembic permits empty migration hooks, including merge revisions.
     # e.g. a hook specification whose body is meant to be empty
     return any(
         d not in _ABSTRACT_DECORATORS and d not in ("staticmethod", "classmethod", "property") for d in sym.decorators
@@ -637,9 +647,8 @@ _RUN_BLOCK = re.compile(r"^[|>](?:[1-9][+-]?|[+-][1-9]?)?$")
 _REUSABLE_WORKFLOW = re.compile(r"^\s*uses:\s*[^#\n]*\.github/workflows/", re.MULTILINE)
 
 
-def _workflow_test_steps(text: str) -> Iterator[tuple[int, bool]]:
-    """Recognized or possible test commands in simple YAML run scalars."""
-    from ..claims import _test_command
+def _workflow_commands(text: str) -> Iterator[tuple[int, str]]:
+    """Commands in simple YAML run scalars."""
 
     lines = text.splitlines()
     index = 0
@@ -662,6 +671,13 @@ def _workflow_test_steps(text: str) -> Iterator[tuple[int, bool]]:
                 block.append(continuation.strip())
                 index += 1
             command = " ".join(map(_strip_recipe_comment, block)) if folded else "\n".join(block)
+        yield no, command
+
+
+def _workflow_test_steps(text: str) -> Iterator[tuple[int, bool]]:
+    from ..claims import _test_command
+
+    for no, command in _workflow_commands(text):
         found = _test_command(command)
         if found is not None:
             # A shell heredoc or escaped continuation may contain literal, non-executed text.
@@ -756,6 +772,140 @@ def _current_workflows(ctx: CheckContext) -> list[str] | None:
         return None
 
 
+def _workflow_triggers(text: str) -> tuple[int, set[str]] | None:
+    """Read simple GitHub Actions event declarations conservatively."""
+    lines = text.splitlines()
+    declarations = [
+        (i, m.group(1)) for i, line in enumerate(lines) if (m := re.fullmatch(r"""(?:on|'on'|"on"):\s*(.*)""", line))
+    ]
+    if len(declarations) != 1:
+        return None
+
+    index, value = declarations[0]
+    value = _strip_recipe_comment(value).strip()
+    event_pattern = r"[A-Za-z_][A-Za-z0-9_]*"
+
+    def event_name(raw: str) -> str | None:
+        raw = raw.strip()
+        if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
+            raw = raw[1:-1]
+        return raw if re.fullmatch(event_pattern, raw) else None
+
+    if value:
+        if value.startswith("[") and value.endswith("]"):
+            parts = value[1:-1].split(",")
+        else:
+            parts = [value]
+        events = [event_name(part) for part in parts]
+        if any(event is None for event in events):
+            return None
+        return index + 1, set(events)
+
+    events: set[str] = set()
+    indent = None
+    style = None
+    for line in lines[index + 1 :]:
+        line = _strip_recipe_comment(line).rstrip()
+        if not line.strip():
+            continue
+        if not line.startswith(" "):
+            break
+        width = len(line) - len(line.lstrip(" "))
+        if indent is None:
+            indent = width
+        if width > indent:
+            continue
+        if width < indent:
+            return None
+
+        entry = line.strip()
+        entry_style = "list" if entry.startswith("- ") else "mapping"
+        if style is not None and style != entry_style:
+            return None
+        style = entry_style
+
+        if entry.startswith("- "):
+            name = event_name(entry[2:])
+        else:
+            key, sep, rest = entry.partition(":")
+            if not sep or rest.strip() not in ("", "{}"):
+                return None
+            name = event_name(key)
+
+        if name is None or name in events:
+            return None
+        events.add(name)
+
+    return (index + 1, events) if events else None
+
+
+def _removed_workflow_triggers(ctx: CheckContext) -> Iterator[Finding]:
+    """WC403: a test workflow loses its automatic CI triggers."""
+    automatic = {"push", "pull_request"}
+    # Other events, and other workflows, that still start the tests without a person.
+    started = automatic | {"pull_request_target", "merge_group", "workflow_call", "workflow_run"}
+    others: list[str] | None = None
+
+    for path, old in sorted(ctx.changes.base_sources.items()):
+        old_path = ctx.changes.renamed_from.get(path, path)
+
+        if (
+            old is None
+            or not gitdiff.is_workflow(old_path)
+            or not gitdiff.is_workflow(path)
+            or ctx.config.is_excluded(old_path)
+            or ctx.config.is_excluded(path)
+        ):
+            continue
+
+        if path in ctx.changes.deleted_files:
+            continue
+
+        current = _read_text(ctx, path, base=False)
+        if current is None:
+            continue
+
+        before = _workflow_triggers(old)
+        after = _workflow_triggers(current)
+
+        if before is None or after is None:
+            continue
+
+        _, old_events = before
+        line_no, new_events = after
+
+        if not old_events & automatic or new_events & started:
+            continue
+
+        if not any(known for _, known in _workflow_test_steps(old)):
+            continue
+
+        if not any(known for _, known in _workflow_test_steps(current)):
+            continue
+
+        if _is_suppressed_wc403(current, line_no):
+            continue
+
+        if others is None:
+            others = _current_workflows(ctx)
+            if others is None:
+                return  # another CI service may run the tests
+        if any(
+            _workflow_may_run_tests(text) and ((events := _workflow_triggers(text)) is None or events[1] & started)
+            for text in others
+        ):
+            return
+
+        yield finding(
+            "WC403",
+            Severity.WARNING,
+            path,
+            line_no,
+            "this test workflow no longer runs on push or pull_request",
+            "Restore a push or pull_request trigger so CI runs automatically.",
+        )
+
+
 def removed_ci_test_steps(ctx: CheckContext) -> Iterator[Finding]:
     """WC403: the change removes the last statically recognized CI test step."""
     candidates = []
@@ -841,12 +991,20 @@ def _ini_addopts(text: str, filename: str, key: str = "addopts") -> tuple[str, i
     return None
 
 
+def _toml_setting(data: object, *keys: str) -> object:
+    for key in keys:
+        if not isinstance(data, dict):
+            return None
+        data = data.get(key)
+    return data
+
+
 def _toml_addopts(text: str, key: str = "addopts") -> tuple[list[str], int] | None:
     try:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError:
         return None
-    raw = data.get("tool", {}).get("pytest", {}).get("ini_options", {}).get(key)
+    raw = _toml_setting(data, "tool", "pytest", "ini_options", key)
     if isinstance(raw, str):
         tokens = _split_addopts(raw)
     elif isinstance(raw, list):
@@ -1065,6 +1223,192 @@ def _pytest_settings_weakened(ctx: CheckContext) -> Iterator[Finding]:
             )
 
 
+def _format_threshold(value: float) -> str:
+    return str(int(value)) if value.is_integer() else f"{value:g}"
+
+
+def _ini_fail_under(text: str, filename: str) -> tuple[float, int] | None:
+    target_section = "coverage:report" if filename == "setup.cfg" else "report"
+    section = ""
+    for idx, raw in enumerate(text.splitlines(), start=1):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith(("#", ";")):
+            continue
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped[1:-1].strip().lower()
+            continue
+        if section != target_section:
+            continue
+        if match := re.match(r"^fail_under\s*[:=]\s*([+-]?(?:\d+\.?\d*|\.\d+))\s*(?:[#;].*)?$", stripped, re.I):
+            try:
+                return float(match.group(1)), idx
+            except ValueError:
+                return None
+    return None
+
+
+def _toml_fail_under(text: str) -> tuple[float, int] | None:
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return None
+    raw = _toml_setting(data, "tool", "coverage", "report", "fail_under")
+    if isinstance(raw, bool) or not isinstance(raw, int | float):
+        return None
+    in_section = False
+    line_no = 1
+    for idx, line in enumerate(text.splitlines(), start=1):
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_section = stripped == "[tool.coverage.report]"
+            continue
+        if in_section and re.match(r"^fail_under\s*=", stripped):
+            line_no = idx
+            break
+    return float(raw), line_no
+
+
+def _extract_cov_fail_under(tokens: list[str], option: str = "--cov-fail-under") -> float | None:
+    result: float | None = None
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok.startswith(option + "="):
+            raw_val = tok.split("=", 1)[1]
+            with suppress(ValueError):
+                result = float(raw_val)
+        elif tok == option and idx + 1 < len(tokens):
+            with suppress(ValueError):
+                result = float(tokens[idx + 1])
+            idx += 1
+        idx += 1
+    return result
+
+
+def _coverage_limits(name: str, text: str) -> dict[str, tuple[float, int]]:
+    limits = {}
+    if name == "pyproject.toml":
+        report = _toml_fail_under(text)
+        opts = _toml_addopts(text)
+    else:
+        report = _ini_fail_under(text, name) if name in (".coveragerc", "setup.cfg") else None
+        ini = _ini_addopts(text, name) if name in _PYTEST_INI_FILES else None
+        opts = (_split_addopts(ini[0]), ini[1]) if ini else None
+    if report:
+        limits["`fail_under`"] = report
+    if opts and (limit := _extract_cov_fail_under(opts[0])) is not None:
+        limits["`--cov-fail-under`"] = (limit, opts[1])
+    return limits
+
+
+def _command_limits(script: str) -> Iterator[float]:
+    for line in re.sub(r"\\\r?\n", " ", script).splitlines():
+        command = _strip_recipe_comment(line.strip())
+        if "fail-under" not in command:
+            continue
+        tokens = _split_addopts(command)
+        if tokens[:2] == ["coverage", "report"] or tokens[:4] == ["python", "-m", "coverage", "report"]:
+            value = _extract_cov_fail_under(tokens, "--fail-under")
+        elif _runs_tests(command):
+            value = _extract_cov_fail_under(tokens)
+        else:
+            continue
+        if value is not None:
+            yield value
+
+
+def _remaining_limits(ctx: CheckContext, folder: PurePosixPath) -> Iterator[float]:
+    """Look for replacement limits within this project and its CI, including unchanged files."""
+    paths = {str(folder / name) for name in (*_PYTEST_INI_FILES, ".coveragerc", "pyproject.toml", "Makefile")}
+    tree = ctx.index.staged_tree
+    if tree is not None:
+        paths.update(p for p in tree.blobs if gitdiff.is_workflow(p))
+        sources = tree.read(paths)
+    else:
+        root = ctx.index.root
+        paths.update(p.relative_to(root).as_posix() for p in (root / ".github/workflows").glob("*.y*ml"))
+        sources = {
+            p: _read_text(ctx, p, base=False) or ""
+            for p in paths
+            if ctx.index.has_file(p)
+            and not (root / p).is_symlink()
+            and (root / p).resolve().is_relative_to(root.resolve())
+        }
+    for path, text in sources.items():
+        name = PurePosixPath(path).name
+        if gitdiff.is_workflow(path):
+            for _, script in _workflow_commands(text):
+                yield from _command_limits(script)
+        elif name == "Makefile":
+            for line in re.sub(r"\\\r?\n", " ", text).splitlines():
+                if line.startswith("\t"):
+                    yield from _command_limits(line.lstrip().lstrip("@+-"))
+        else:
+            if name == "tox.ini":
+                in_commands = False
+                for line in text.splitlines():
+                    if match := re.match(r"^\s*commands\s*=\s*(.*)", line):
+                        in_commands = True
+                        yield from _command_limits(match[1])
+                    elif in_commands and line.startswith((" ", "\t")):
+                        yield from _command_limits(line)
+                    elif line.strip():
+                        in_commands = False
+            for value, _ in _coverage_limits(PurePosixPath(path).name, text).values():
+                yield value
+
+
+def _coverage_limit_weakened(ctx: CheckContext) -> Iterator[Finding]:
+    """WC403: coverage fail_under / --cov-fail-under lowered or removed."""
+    for path in sorted(ctx.changes.base_sources):
+        if not gitdiff.is_pytest_settings(path):
+            continue
+        folder = PurePosixPath(path).parent
+        tree = ctx.index.staged_tree
+        if folder != PurePosixPath(".") and path in ctx.changes.deleted_files:
+            if tree is not None:
+                if str(folder) not in tree.directories:
+                    continue
+            else:
+                directory = ctx.index.root / folder
+                if not directory.is_dir() or not any(directory.iterdir()):
+                    continue
+        name = PurePosixPath(path).name
+        old_text = _read_text(ctx, path, base=True)
+        if not old_text:
+            continue
+        new_text = "" if path in ctx.changes.deleted_files else _read_text(ctx, path, base=False) or ""
+        current = _coverage_limits(name, new_text)
+        for label, (old_val, old_line) in _coverage_limits(name, old_text).items():
+            new_pair = current.get(label)
+            if new_pair is None:
+                if any(limit >= old_val for limit in _remaining_limits(ctx, folder)):
+                    continue
+                line_no = old_line if new_text else 1
+                if _is_suppressed_wc403(new_text, line_no):
+                    continue
+                yield finding(
+                    "WC403",
+                    Severity.WARNING,
+                    path,
+                    line_no,
+                    f"coverage limit {label} removed (was {_format_threshold(old_val)})",
+                    "Keep the coverage threshold instead of removing it to make checks pass.",
+                )
+            else:
+                new_val, new_line = new_pair
+                if new_val >= old_val or _is_suppressed_wc403(new_text, new_line):
+                    continue
+                yield finding(
+                    "WC403",
+                    Severity.WARNING,
+                    path,
+                    new_line,
+                    f"coverage limit {label} lowered from {_format_threshold(old_val)} to {_format_threshold(new_val)}",
+                    "Restore the previous coverage threshold or cover the new code with tests.",
+                )
+
+
 _COVERAGE_MARKERS = {"no-cover", "no-cover-allowed"}
 
 
@@ -1272,9 +1616,11 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
     yield from _unchecked_new_tests(ctx)
     yield from masked_test_steps(ctx)
     yield from removed_ci_test_steps(ctx)
+    yield from _removed_workflow_triggers(ctx)
     yield from _pytest_settings_weakened(ctx)
+    yield from _coverage_limit_weakened(ctx)
     yield from _new_coverage_exclusions(ctx)
-    yield from disabled_linter_settings(ctx)
+    yield from _disabled_linter_settings(ctx)
     own_names = _own_test_names(ctx)
     moved = _new_test_names(ctx, own_names)
     source_removed = _source_removed(ctx)
@@ -1465,77 +1811,96 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
                     old.qualname,
                 )
 
-def _load_toml(text: str | None) -> dict:
-    if not text:
-        return {}
+
+def _load_toml(text: str) -> dict:
     try:
         return tomllib.loads(text)
     except tomllib.TOMLDecodeError:
         return {}
 
 
-def _ruff_ignored(data: dict) -> dict[str, set[str]]:
-    tool = data.get("tool")
-    if not isinstance(tool, dict):
-        return {}
-    ruff = tool.get("ruff")
-    if not isinstance(ruff, dict):
-        return {}
-    out: dict[str, set[str]] = {}
-    sections: list[tuple[str, dict]] = [("tool.ruff", ruff)]
-    lint = ruff.get("lint")
-    if isinstance(lint, dict):
-        sections.append(("tool.ruff.lint", lint))
-    for prefix, sec in sections:
-        for key in ("ignore", "extend-ignore"):
-            vals = sec.get(key)
-            if isinstance(vals, list):
-                out[f"{prefix}.{key}"] = {v for v in vals if isinstance(v, str)}
-    return out
+def _ruff_rules(data: dict, key: str) -> set[str]:
+    """The rules under `key` and `extend-<key>`, in `[tool.ruff]` and `[tool.ruff.lint]` together."""
+    rules: set[str] = set()
+    for section in (("tool", "ruff"), ("tool", "ruff", "lint")):
+        for name in (key, f"extend-{key}"):
+            value = _toml_setting(data, *section, name)
+            if isinstance(value, list):
+                rules |= {item for item in value if isinstance(item, str)}
+    return rules
 
 
-def disabled_linter_settings(ctx: CheckContext) -> Iterator[Finding]:
-    """WC403: a linter rule or type checker is switched off in pyproject.toml."""
-    changed = set(ctx.changes.changed_files) | set(ctx.changes.new_files)
-    for path in sorted(changed):
-        if PurePosixPath(path).name != "pyproject.toml":
+def _ruff_covers(prefix: str, rule: str) -> bool:
+    """`F` covers `F821`, but `E` does not cover `ERA001`."""
+    if prefix in ("ALL", rule):
+        return True
+    letters = prefix.rstrip("0123456789")
+    return rule.startswith(prefix) and (prefix == "PL" or not rule[len(letters) :][:1].isalpha())
+
+
+def _newly_ignored_ruff_rules(old: dict, new: dict) -> list[str]:
+    old_ignored = _ruff_rules(old, "ignore")
+    old_on = _ruff_rules(old, "select")
+    just_on = _ruff_rules(new, "select") - old_on
+    has_select = any(
+        _toml_setting(old, *section, "select") is not None for section in (("tool", "ruff"), ("tool", "ruff", "lint"))
+    )
+
+    def overlaps(rule: str, prefixes: set[str]) -> bool:
+        return any(_ruff_covers(p, rule) or _ruff_covers(rule, p) for p in prefixes)
+
+    return sorted(
+        rule
+        for rule in _ruff_rules(new, "ignore")
+        if not any(_ruff_covers(p, rule) for p in old_ignored)
+        # A rule that did not run before is not switched off, e.g. `select` gains D and `ignore` gains D203.
+        and (overlaps(rule, old_on) or (not has_select and not overlaps(rule, just_on)))
+    )
+
+
+def _disabled_linter_settings(ctx: CheckContext) -> Iterator[Finding]:
+    """WC403: a Ruff rule or mypy is switched off in pyproject.toml."""
+    for path, added in sorted(ctx.changes.added_lines.items()):
+        where = PurePosixPath(path)
+        old_text, new_text = _read_text(ctx, path, base=True), _read_text(ctx, path, base=False)
+        if where.name != "pyproject.toml" or not old_text or not new_text:
             continue
-        new_path = ctx.index.root / path
-        try:
-            new_text = new_path.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
+        # The settings may only have moved here from a file of their own.
+        moved_from = ("ruff.toml", ".ruff.toml", ".flake8", "mypy.ini", ".mypy.ini")
+        if any(str(where.parent / name) in ctx.changes.deleted_other for name in moved_from):
             continue
-        old_text = ctx.changes.base_sources.get(path)
-        old_data = _load_toml(old_text)
-        new_data = _load_toml(new_text)
+        old, new = _load_toml(old_text), _load_toml(new_text)
+        if not old:
+            continue
+        lines = new_text.splitlines()
 
-        old_ruff = _ruff_ignored(old_data)
-        new_ruff = _ruff_ignored(new_data)
-        for section_key, new_rules in new_ruff.items():
-            added = sorted(new_rules - old_ruff.get(section_key, set()))
-            if added:
-                rules_str = ", ".join(added)
+        def line_of(pattern: str, lines: list[str] = lines, added: set[int] = added) -> int:
+            return next((no for no in sorted(added) if no <= len(lines) and re.search(pattern, lines[no - 1])), 1)
+
+        rules = {rule: line_of(rf"""["']{re.escape(rule)}["']""") for rule in _newly_ignored_ruff_rules(old, new)}
+        rules = {rule: no for rule, no in rules.items() if not _is_suppressed_wc403(new_text, no)}
+        if rules:
+            names = ", ".join(rules)
+            yield finding(
+                "WC403",
+                Severity.WARNING,
+                path,
+                min(rules.values()),
+                f"Ruff now ignores {names} in the whole project",
+                "Fix what the rule reports, or ignore it only on the line that needs it.",
+                names,
+            )
+        ignore_errors = ("tool", "mypy", "ignore_errors")
+        if _toml_setting(new, *ignore_errors) is True and _toml_setting(old, *ignore_errors) is not True:
+            no = line_of(r"\bignore_errors\s*=\s*true")
+            if not _is_suppressed_wc403(new_text, no):
                 yield finding(
                     "WC403",
                     Severity.WARNING,
                     path,
-                    1,
-                    f"Ruff `{section_key}` gained ignored rule(s): {rules_str}",
-                    "Fix the reported issues instead of adding rules to ignore.",
-                    rules_str,
-                )
-
-        old_mypy = old_data.get("tool", {}).get("mypy", {}) if isinstance(old_data.get("tool"), dict) else {}
-        new_mypy = new_data.get("tool", {}).get("mypy", {}) if isinstance(new_data.get("tool"), dict) else {}
-        if isinstance(new_mypy, dict) and new_mypy.get("ignore_errors") is True:
-            if not (isinstance(old_mypy, dict) and old_mypy.get("ignore_errors") is True):
-                yield finding(
-                    "WC403",
-                    Severity.WARNING,
-                    path,
-                    1,
-                    "mypy `tool.mypy.ignore_errors` was set to true",
-                    "Fix the type errors instead of disabling mypy.",
+                    no,
+                    "mypy now ignores all errors (`ignore_errors = true`)",
+                    "Fix the type errors, or set it only for the modules that need it.",
                     "ignore_errors",
                 )
 

@@ -70,7 +70,7 @@ _NON_SYMBOL_EXTS = {
     "js", "json", "lock", "log", "md", "pdf", "png", "py", "pyc", "rst", "sh", "sql", "svg",
     "tar", "toml", "ts", "txt", "wasm", "xml", "yaml", "yml", "zip",
 }  # fmt: skip
-_CACHE_SCHEMA = 62
+_CACHE_SCHEMA = 67
 _MODULE_DUNDERS = {
     "__file__",
     "__name__",
@@ -1003,7 +1003,20 @@ class _Deferred(list):
 
 
 def _call_site(row: list) -> CallSite:
-    return CallSite(*row)
+    call = CallSite(
+        line=row[0],
+        nargs=row[1],
+        kwnames=row[2],
+        star=row[3],
+        kwstar=row[4],
+        expects_error=row[5],
+        end_line=row[6],
+        result_use=row[7],
+        with_statement=row[8] if len(row) > 8 else "",
+    )
+    if len(row) > 9:
+        call.none_result_uses = [(kind, line) for kind, line in row[9]]
+    return call
 
 
 def _name_call(row: list) -> NameCall:
@@ -1020,9 +1033,11 @@ def _module_from_dict(d: dict) -> Module:
     d = dict(d)
     d.setdefault("top_bound_lines", {})
     d["symbols"] = {k: Symbol(**{**v, "params": _spec(v.get("params"))}) for k, v in d["symbols"].items()}
+    d["module_lambdas"] = {name: _spec(spec) for name, spec in d["module_lambdas"].items()}
     d["imports"] = [ImportRef(**i) for i in d["imports"]]
     d["attr_refs"] = _Deferred(d["attr_refs"], lambda a: AttrRef(a[0], a[1], a[2]))
     d["name_loads"] = _Deferred(d["name_loads"], lambda n: NameUse(n[0], n[1]))
+    d["path_refs"] = _Deferred(d.get("path_refs", []), lambda n: NameUse(n[0], n[1]))
     d["hidden_loads"] = [HiddenUse(**h) for h in d["hidden_loads"]]
     d["early_loads"] = [EarlyUse(**h) for h in d.get("early_loads", [])]
     d["typed_attrs"] = [TypedAttr(**a) for a in d.get("typed_attrs", [])]
@@ -1074,7 +1089,7 @@ def _plain(value):
         return [value.name, value.line]
     if isinstance(value, CallSite):
         row = [value.line, value.nargs, list(value.kwnames), value.star, value.kwstar, value.expects_error]
-        return [*row, value.end_line, value.result_use, value.with_statement]
+        return [*row, value.end_line, value.result_use, value.with_statement, _plain(value.none_result_uses)]
     if isinstance(value, NameCall):
         return [value.callee, _plain(value.call), value.arg_type]
     if isinstance(value, MemberAccess):
