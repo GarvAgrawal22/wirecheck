@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import configparser
 import re
 import shlex
 import symtable
@@ -1841,10 +1842,12 @@ def _ruff_covers(prefix: str, rule: str) -> bool:
 def _newly_ignored_ruff_rules(old: dict, new: dict) -> list[str]:
     old_ignored = _ruff_rules(old, "ignore")
     old_on = _ruff_rules(old, "select")
-    just_on = _ruff_rules(new, "select") - old_on
     has_select = any(
         _toml_setting(old, *section, "select") is not None for section in (("tool", "ruff"), ("tool", "ruff", "lint"))
     )
+
+    if not has_select:
+        old_on.update({"E4", "E7", "E9", "F"})
 
     def overlaps(rule: str, prefixes: set[str]) -> bool:
         return any(_ruff_covers(p, rule) or _ruff_covers(rule, p) for p in prefixes)
@@ -1854,30 +1857,72 @@ def _newly_ignored_ruff_rules(old: dict, new: dict) -> list[str]:
         for rule in _ruff_rules(new, "ignore")
         if not any(_ruff_covers(p, rule) for p in old_ignored)
         # A rule that did not run before is not switched off, e.g. `select` gains D and `ignore` gains D203.
-        and (overlaps(rule, old_on) or (not has_select and not overlaps(rule, just_on)))
+        and overlaps(rule, old_on)
     )
+
+
+def _deleted_linter_config(ctx: CheckContext, where: PurePosixPath, names: tuple[str, ...]) -> tuple[str, str]:
+    for name in names:
+        path = str(where.parent / name)
+        if path in ctx.changes.deleted_other:
+            return name, ctx.changes.base_sources.get(path) or ""
+    return "", ""
+
+
+def _old_ruff_config(ctx: CheckContext, where: PurePosixPath, old: dict) -> dict:
+    name, text = _deleted_linter_config(ctx, where, (".ruff.toml", "ruff.toml", ".flake8"))
+    if name.endswith(".toml"):
+        return {"tool": {"ruff": _load_toml(text)}}
+    if name == ".flake8":
+        ini = configparser.ConfigParser(interpolation=None)
+        with suppress(configparser.Error):
+            ini.read_string(text)
+            ignored = _ruff_rules(old, "ignore")
+            for key in ("ignore", "extend-ignore"):
+                ignored.update(ini.get("flake8", key, fallback="").replace(",", " ").split())
+            previous = _toml_setting(old, "tool", "ruff")
+            lint = dict(previous) if isinstance(previous, dict) else {}
+            lint["extend-ignore"] = sorted(ignored)
+            return {"tool": {"ruff": lint}}
+    return old
+
+
+def _linter_setting_line(text: str, added: set[int], rule: str | None = None) -> int:
+    # tomllib has no source positions. Probe candidate lines and let it resolve the
+    # setting, including dotted keys, multiline lists, and quoted table names.
+    lines = text.splitlines(keepends=True)
+    marker = "__wirecheck_location__"
+    while marker in text:
+        marker += "_"
+    pattern = re.compile(rf"""(["']){re.escape(rule)}\1""" if rule else r"\btrue\b")
+    candidates = [i for i, line in enumerate(lines) if pattern.search(line)]
+    for i in sorted(candidates, key=lambda i: i + 1 not in added):
+        replacement = f'"{marker}"' if rule else "false"
+        changed = pattern.sub(replacement, lines[i])
+        data = _load_toml("".join([*lines[:i], changed, *lines[i + 1 :]]))
+        if rule and marker in _ruff_rules(data, "ignore"):
+            return i + 1
+        if not rule and _toml_setting(data, "tool", "mypy", "ignore_errors") is False:
+            return i + 1
+    return 1
 
 
 def _disabled_linter_settings(ctx: CheckContext) -> Iterator[Finding]:
     """WC403: a Ruff rule or mypy is switched off in pyproject.toml."""
     for path, added in sorted(ctx.changes.added_lines.items()):
         where = PurePosixPath(path)
-        old_text, new_text = _read_text(ctx, path, base=True), _read_text(ctx, path, base=False)
-        if where.name != "pyproject.toml" or not old_text or not new_text:
+        if where.name != "pyproject.toml":
             continue
-        # The settings may only have moved here from a file of their own.
-        moved_from = ("ruff.toml", ".ruff.toml", ".flake8", "mypy.ini", ".mypy.ini")
-        if any(str(where.parent / name) in ctx.changes.deleted_other for name in moved_from):
+        old_text, new_text = _read_text(ctx, path, base=True), _read_text(ctx, path, base=False)
+        if not old_text or not new_text:
             continue
         old, new = _load_toml(old_text), _load_toml(new_text)
         if not old:
             continue
-        lines = new_text.splitlines()
-
-        def line_of(pattern: str, lines: list[str] = lines, added: set[int] = added) -> int:
-            return next((no for no in sorted(added) if no <= len(lines) and re.search(pattern, lines[no - 1])), 1)
-
-        rules = {rule: line_of(rf"""["']{re.escape(rule)}["']""") for rule in _newly_ignored_ruff_rules(old, new)}
+        rules = {
+            rule: _linter_setting_line(new_text, added, rule)
+            for rule in _newly_ignored_ruff_rules(_old_ruff_config(ctx, where, old), new)
+        }
         rules = {rule: no for rule, no in rules.items() if not _is_suppressed_wc403(new_text, no)}
         if rules:
             names = ", ".join(rules)
@@ -1892,7 +1937,13 @@ def _disabled_linter_settings(ctx: CheckContext) -> Iterator[Finding]:
             )
         ignore_errors = ("tool", "mypy", "ignore_errors")
         if _toml_setting(new, *ignore_errors) is True and _toml_setting(old, *ignore_errors) is not True:
-            no = line_of(r"\bignore_errors\s*=\s*true")
+            _, ini_text = _deleted_linter_config(ctx, where, ("mypy.ini", ".mypy.ini"))
+            ini = configparser.ConfigParser(interpolation=None)
+            with suppress(configparser.Error, ValueError):
+                ini.read_string(ini_text)
+                if ini.getboolean("mypy", "ignore_errors", fallback=False):
+                    continue
+            no = _linter_setting_line(new_text, added)
             if not _is_suppressed_wc403(new_text, no):
                 yield finding(
                     "WC403",
